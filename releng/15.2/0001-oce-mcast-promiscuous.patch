@@ -1,4 +1,4 @@
-From 563f6b6bc9b5ec8740dc4347ba45f812050a24e3 Mon Sep 17 00:00:00 2001
+From 0dc637b43caae20e4d970fc45d74ef26cf80f337 Mon Sep 17 00:00:00 2001
 From: "Caleb L. Power" <cpower@axonibyte.com>
 Date: Fri, 18 Dec 2026 17:40:16 +0000
 Subject: [PATCH] oce: request multicast promiscuous mode along with MAC
@@ -23,10 +23,48 @@ Two CARP nodes behind such a bridge both believe themselves master.
 Set MBX_RX_IFACE_FLAGS_MCAST_PROMISCUOUS in the mask and, when MAC promiscuous
 is requested, in the flags.  The VLAN-only path (bit 1) is unchanged.  The
 flag was already listed in OCE_CAPAB_FLAGS; nothing enabled it.
----
- sys/dev/oce/oce_mbox.c | 17 ++++++++++++++---
- 1 file changed, 14 insertions(+), 3 deletions(-)
 
+Second half, found when the first was tested on the same machine: the
+flag above takes effect, and the first multicast list change undoes it.
+oce_hw_update_multicast() sends OPCODE_COMMON_SET_IFACE_MULTICAST with its
+own `promiscuous` byte, set to 1 only when the list has outgrown the
+hardware table and 0 otherwise, and the firmware treats that 0 as "leave
+multicast promiscuous mode".  Any IP_ADD_MEMBERSHIP or drop on the
+interface therefore turned the fix off again.  Measured: with the flag
+patch alone, re-adding oce0 to the bridge made LAN multicast appear
+(22 frames in 5 s, 8 CARP advertisements captured), and one
+join-then-leave of a group on oce0 took it back to zero, while the
+NIC's own address_match_errors counter kept rising at the LAN's
+multicast rate -- the frames reached the port and were dropped by the
+filter.  Keep `promiscuous = 1` in the multicast update while the
+interface is promiscuous.  When promiscuous mode is left, the next
+update sends 0 as before.
+---
+ sys/dev/oce/oce_hw.c   | 10 ++++++++++
+ sys/dev/oce/oce_mbox.c | 17 ++++++++++++++---
+ 2 files changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/sys/dev/oce/oce_hw.c b/sys/dev/oce/oce_hw.c
+index b25bd2851cd5..868f1145a0b0 100644
+--- a/sys/dev/oce/oce_hw.c
++++ b/sys/dev/oce/oce_hw.c
+@@ -567,6 +567,16 @@ oce_hw_update_multicast(POCE_SOFTC sc)
+ 		*/
+ 		req->params.req.promiscuous = 1;
+ 	}
++	if (sc->promisc) {
++		/* The interface is promiscuous (a bridge member, tcpdump):
++		 * keep accepting every multicast frame. Without this, each
++		 * multicast list change sends promiscuous = 0 and the
++		 * firmware drops the MCAST_PROMISCUOUS state that
++		 * oce_rxf_set_promiscuous() established, so a bridged oce
++		 * port silently stops seeing multicast it has not joined.
++		 */
++		req->params.req.promiscuous = 1;
++	}
+ 
+ 	req->params.req.if_id = sc->if_id;
+ 	rc = oce_update_multicast(sc, &dma);
 diff --git a/sys/dev/oce/oce_mbox.c b/sys/dev/oce/oce_mbox.c
 index 2aaf329ffb45..933247030cdf 100644
 --- a/sys/dev/oce/oce_mbox.c

@@ -49,6 +49,22 @@ bridge both believed themselves master.
 The patch sets MBX_RX_IFACE_FLAGS_MCAST_PROMISCUOUS in the mask and, when MAC
 promiscuous is requested (bit 0), in the flags. The VLAN-only path (bit 1) is
 unchanged. The flag was already listed in OCE_CAPAB_FLAGS; nothing enabled it.
+
+Second hunk (v2, 2026-12-18, found when v1 was tested on the same machine):
+the flag takes effect, and the first multicast list change undoes it.
+`oce_hw_update_multicast()` sends OPCODE_COMMON_SET_IFACE_MULTICAST with its
+own `promiscuous` byte, 1 only when the list has outgrown the hardware table
+and 0 otherwise, and the firmware treats that 0 as "leave multicast
+promiscuous mode". Measured with v1 installed: re-adding oce0 to the bridge
+(which re-issues the promiscuous command) made LAN multicast appear, 22
+frames in 5 s and 8 CARP advertisements captured with no group joined; one
+join-then-leave on oce0 took it back to 0 in 5 s, while the NIC's
+`dev.oce.0.stats.rx.err.address_match_errors` kept rising at the LAN's
+multicast rate (+96 in 20 s): the frames reached the port and the filter
+dropped them. v2 keeps `promiscuous = 1` in the multicast update while the
+interface is promiscuous (`sc->promisc`). Leaving promiscuous mode still
+sends 0 on the next update, as before.
+
 Builds clean as a module against releng/15.2 (188a89823921).
 
 Until the kernel package carries it, the affected host runs a userland
