@@ -1,0 +1,61 @@
+From 563f6b6bc9b5ec8740dc4347ba45f812050a24e3 Mon Sep 17 00:00:00 2001
+From: "Caleb L. Power" <cpower@axonibyte.com>
+Date: Fri, 18 Dec 2026 17:40:16 +0000
+Subject: [PATCH] oce: request multicast promiscuous mode along with MAC
+ promiscuous mode
+
+IFF_PROMISC on FreeBSD means every frame on the wire, multicast included.
+if_bridge(4) relies on exactly that: it puts its members in promiscuous
+mode and forwards whatever they receive, so a guest behind the bridge is
+reached by other hosts' multicast (CARP advertisements, IPv6 neighbor
+discovery, mDNS) only if the member NIC delivers multicast frames for
+groups the host itself has not joined.
+
+oce_rxf_set_promiscuous() asked the firmware for MBX_RX_IFACE_FLAGS_PROMISCUOUS
+and the VLAN variant, which the Emulex firmware treats as unicast-promiscuous:
+multicast stayed governed by the programmed multicast list, which on a bridge
+member is empty.  Measured on a PRIMERGY RX2530 M2 (Emulex OneConnect, oce0
+in a bridge with bhyve guests): tcpdump on oce0 in promiscuous mode saw zero
+LAN multicast of any kind, including 224.0.0.1, while an explicit
+IP_ADD_MEMBERSHIP for 224.0.0.18 on oce0 made the CARP stream appear at once.
+Two CARP nodes behind such a bridge both believe themselves master.
+
+Set MBX_RX_IFACE_FLAGS_MCAST_PROMISCUOUS in the mask and, when MAC promiscuous
+is requested, in the flags.  The VLAN-only path (bit 1) is unchanged.  The
+flag was already listed in OCE_CAPAB_FLAGS; nothing enabled it.
+---
+ sys/dev/oce/oce_mbox.c | 17 ++++++++++++++---
+ 1 file changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/sys/dev/oce/oce_mbox.c b/sys/dev/oce/oce_mbox.c
+index 2aaf329ffb45..933247030cdf 100644
+--- a/sys/dev/oce/oce_mbox.c
++++ b/sys/dev/oce/oce_mbox.c
+@@ -896,10 +896,21 @@ oce_rxf_set_promiscuous(POCE_SOFTC sc, uint8_t enable)
+ 
+ 	req =  &fwcmd->params.req;
+ 	req->iface_flags_mask = MBX_RX_IFACE_FLAGS_PROMISCUOUS |
+-				MBX_RX_IFACE_FLAGS_VLAN_PROMISCUOUS;
+-	/* Bit 0 Mac promisc, Bit 1 Vlan promisc */
++				MBX_RX_IFACE_FLAGS_VLAN_PROMISCUOUS |
++				MBX_RX_IFACE_FLAGS_MCAST_PROMISCUOUS;
++	/*
++	 * Bit 0 Mac promisc, Bit 1 Vlan promisc.
++	 *
++	 * IFF_PROMISC means every frame on the wire, multicast included:
++	 * if_bridge(4) puts its members in promiscuous mode and forwards
++	 * whatever they receive, and a guest behind the bridge (CARP, IPv6
++	 * ND, mDNS) is only reached if the member NIC delivers multicast it
++	 * has not itself joined.  The firmware's MAC promiscuous flag covers
++	 * unicast only, so ask for multicast promiscuous along with it.
++	 */
+ 	if (enable & 0x01)
+-		req->iface_flags = MBX_RX_IFACE_FLAGS_PROMISCUOUS;
++		req->iface_flags = MBX_RX_IFACE_FLAGS_PROMISCUOUS |
++		    MBX_RX_IFACE_FLAGS_MCAST_PROMISCUOUS;
+ 
+ 	if (enable & 0x02)
+ 		req->iface_flags |= MBX_RX_IFACE_FLAGS_VLAN_PROMISCUOUS;
+-- 
+2.56.1
+

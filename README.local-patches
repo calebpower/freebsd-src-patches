@@ -1,0 +1,62 @@
+FreeBSD src: local patches
+==========================
+
+Patches to the FreeBSD source tree that a release still needs, kept as diffs
+and nothing else. The builder (a roller running mkbase) fast-forwards an
+upstream releng worktree, creates a throwaway build branch from its head,
+applies every patch under `releng/<X.Y>/` to it with `git am`, and builds from
+that branch. A patch that no longer applies BLOCKS the build and names itself;
+that is the moment to look, not a thing to route around.
+
+This repository is data. It knows nothing about how the build runs; the
+builder knows nothing about what the patches do. Compare the poudriere overlay
+(calebpower/poudriere-overlay-local) for the ports side: same shape, same
+contract, same reason.
+
+Each patch is a `git format-patch` commit with its reasoning in the message,
+so it can be sent upstream as it is. A section below names the exit condition
+for each; when upstream takes the change, the patch stops applying, the build
+blocks, and the section says to drop it.
+
+Layout
+------
+
+    releng/<X.Y>/NNNN-<topic>.patch     applied in NNNN order, `git am -3`
+
+A patch that applies to more than one release is copied, not shared: the
+releases diverge and each copy is tested against its own tree.
+
+releng/15.2
+===========
+
+0001-oce-mcast-promiscuous  --  Emulex oce(4): multicast promiscuous with promiscuous
+------------------------------------------------------------------------------------
+`oce_rxf_set_promiscuous()` asks the firmware for MAC and VLAN promiscuous
+mode only. The Emulex firmware treats MAC promiscuous as unicast-promiscuous;
+multicast stays governed by the programmed multicast list, which on an
+if_bridge(4) member is empty, because the host's own IP (and so its group
+memberships) lives on the bridge. So a bridged oce port delivers NO LAN
+multicast to the guests behind it: no CARP advertisements, no IPv6 neighbor
+discovery, no mDNS.
+
+Measured on a PRIMERGY RX2530 M2 (OneConnect, oce0 in bridge0 with bhyve
+guests), FreeBSD 13.2 and 15.2 alike: tcpdump on oce0 in promiscuous mode saw
+zero multicast of any kind for 14 s on a LAN carrying three CARP streams and
+pings to 224.0.0.1, while a single IP_ADD_MEMBERSHIP(224.0.0.18) on oce0
+made the CARP stream appear within a second. Two CARP peers behind that
+bridge both believed themselves master.
+
+The patch sets MBX_RX_IFACE_FLAGS_MCAST_PROMISCUOUS in the mask and, when MAC
+promiscuous is requested (bit 0), in the flags. The VLAN-only path (bit 1) is
+unchanged. The flag was already listed in OCE_CAPAB_FLAGS; nothing enabled it.
+Builds clean as a module against releng/15.2 (188a89823921).
+
+Until the kernel package carries it, the affected host runs a userland
+joiner that keeps oce0 subscribed to 224.0.0.18; that is the workaround this
+patch retires.
+
+Upstream: to be submitted (bugs.freebsd.org, kern, dev/oce). EXIT CONDITION:
+drop this patch once `git am` of it fails against the releng branch because
+oce_mbox.c already requests MCAST_PROMISCUOUS, i.e. once
+`grep -c MCAST_PROMISCUOUS sys/dev/oce/oce_mbox.c` on the upstream head is
+non-zero.
